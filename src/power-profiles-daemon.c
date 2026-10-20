@@ -440,10 +440,17 @@ send_dbus_event (PpdApp         *data,
 }
 
 static void
-save_configuration (PpdApp *data)
+write_configuration (PpdApp *data)
 {
   g_autoptr(GError) error = NULL;
 
+  if (!g_key_file_save_to_file (data->config, data->config_path, &error))
+    g_warning ("Could not save configuration file '%s': %s", data->config_path, error->message);
+}
+
+static void
+save_configuration (PpdApp *data)
+{
   if (PPD_IS_DRIVER_CPU (data->cpu_driver)) {
     g_key_file_set_string (data->config, "State", "CpuDriver",
                            ppd_driver_get_driver_name (PPD_DRIVER (data->cpu_driver)));
@@ -459,8 +466,7 @@ save_configuration (PpdApp *data)
 
   g_key_file_set_boolean (data->config, "State", "battery_aware", data->battery_support);
 
-  if (!g_key_file_save_to_file (data->config, data->config_path, &error))
-    g_warning ("Could not save configuration file '%s': %s", data->config_path, error->message);
+  write_configuration (data);
 }
 
 static gboolean
@@ -650,10 +656,12 @@ set_battery_support (PpdApp *data, gboolean battery_support, GError **error)
   }
 
   data->battery_support = battery_support;
+  /* before the restart, which reads it back in apply_configuration() */
   g_key_file_set_boolean (data->config, "State", "battery_aware", data->battery_support);
   g_debug("battery_aware set to %s", data->battery_support ? "TRUE" : "FALSE");
 
   restart_profile_drivers_for_default_app ();
+  write_configuration (data);
 
   return TRUE;
 }
@@ -1026,6 +1034,7 @@ static gboolean set_action_enabled (PpdApp                *data,
       /* the only writer of [Actions], so it holds just the user's choices */
       g_key_file_set_boolean (data->config, "Actions", action_name, active);
       restart_profile_drivers_for_default_app ();
+      write_configuration (data);
       return TRUE;
     }
   }

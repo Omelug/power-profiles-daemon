@@ -3120,6 +3120,98 @@ class Tests(dbusmock.DBusTestCase):
         )
         self.assertEqual(cmd.returncode, 1)
 
+    def test_battery_aware_saved_at_once(self):
+        """Check that configure-battery-aware survives a restart"""
+        self.start_dbus_template(
+            "upower",
+            {"DaemonVersion": "0.99", "OnBattery": False},
+        )
+        self.start_daemon()
+        subprocess.run(
+            self.powerprofilesctl_command() + ["configure-battery-aware", "--disable"],
+            capture_output=True,
+            check=True,
+        )
+        self.stop_daemon()
+
+        self.start_daemon()
+        cmd = subprocess.run(
+            self.powerprofilesctl_command() + ["query-battery-aware"],
+            capture_output=True,
+            check=True,
+        )
+        self.assertIn(
+            "Dynamic changes from charger and battery events: False",
+            cmd.stdout.decode("utf-8"),
+        )
+
+    def test_action_choice_saved_at_once(self):
+        """Check that configure-action survives a restart"""
+        self.create_amd_apu()
+        self.start_daemon()
+        subprocess.run(
+            self.powerprofilesctl_command()
+            + ["configure-action", "amdgpu_dpm", "--enable"],
+            capture_output=True,
+            check=True,
+        )
+        self.stop_daemon()
+
+        self.start_daemon()
+        self.assert_action_enabled("amdgpu_dpm")
+
+    def test_action_choice_keeps_held_profile_unsaved(self):
+        """Check that configure-action doesn't save a held profile"""
+        self.create_amd_apu()
+        self.create_platform_profile()
+        self.start_daemon()
+        self.call_dbus_method(
+            "HoldProfile",
+            GLib.Variant("(sss)", ("performance", "testReason", "testApplication")),
+        )
+        self.assert_eventually(
+            lambda: self.get_dbus_property("ActiveProfile") == "performance"
+        )
+        subprocess.run(
+            self.powerprofilesctl_command()
+            + ["configure-action", "amdgpu_dpm", "--enable"],
+            capture_output=True,
+            check=True,
+        )
+        self.stop_daemon()
+
+        self.write_file_contents(
+            os.path.join(
+                self.testbed.get_root_dir(), "sys/firmware/acpi/platform_profile"
+            ),
+            "balanced\n",
+        )
+        self.start_daemon()
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+
+    def test_action_choice_keeps_disable_upower_unsaved(self):
+        """Check that configure-action doesn't save --disable-upower"""
+        self.create_amd_apu()
+        self.start_daemon(["--disable-upower"])
+        subprocess.run(
+            self.powerprofilesctl_command()
+            + ["configure-action", "amdgpu_dpm", "--enable"],
+            capture_output=True,
+            check=True,
+        )
+        self.stop_daemon()
+
+        self.start_daemon()
+        cmd = subprocess.run(
+            self.powerprofilesctl_command() + ["query-battery-aware"],
+            capture_output=True,
+            check=True,
+        )
+        self.assertIn(
+            "Dynamic changes from charger and battery events: True",
+            cmd.stdout.decode("utf-8"),
+        )
+
     def test_powerprofilesctl_configure_action_command(self):
         """Check powerprofilesctl configure-action command works"""
 
