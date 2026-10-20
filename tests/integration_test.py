@@ -1022,6 +1022,55 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon(["--block-action", "trickle_charge"])
         self.assert_action_disabled("trickle_charge")
 
+    def test_action_blocklist_not_saved(self):
+        """Test that blocking an action doesn't disable it for good"""
+        self.start_daemon(["--block-action", "trickle_charge"])
+        self.assert_action_disabled("trickle_charge")
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.stop_daemon()
+
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+
+    def test_action_enabled_survives_block(self):
+        """Test that an opt-in action the user enabled survives a blocked run"""
+        self.create_amd_apu()
+        self.start_daemon()
+        self.call_dbus_method(
+            "SetActionEnabled", GLib.Variant("(sb)", ("amdgpu_dpm", True))
+        )
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.stop_daemon()
+
+        self.start_daemon(["--block-action", "amdgpu_dpm"])
+        self.assert_action_disabled("amdgpu_dpm")
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
+        self.stop_daemon()
+
+        self.start_daemon()
+        self.assert_action_enabled("amdgpu_dpm")
+
+    def test_action_enabled_survives_failed_probe(self):
+        """Test that an opt-in action the user enabled survives a failed probe"""
+        self.create_amd_apu()
+        cpuinfo = os.path.join(self.testbed.get_root_dir(), "proc", "cpuinfo")
+        self.start_daemon()
+        self.call_dbus_method(
+            "SetActionEnabled", GLib.Variant("(sb)", ("amdgpu_dpm", True))
+        )
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.stop_daemon()
+
+        os.rename(cpuinfo, cpuinfo + ".bak")
+        self.start_daemon()
+        self.assert_action_disabled("amdgpu_dpm")
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
+        self.stop_daemon()
+
+        os.rename(cpuinfo + ".bak", cpuinfo)
+        self.start_daemon()
+        self.assert_action_enabled("amdgpu_dpm")
+
     def test_driver_blocklist(self):
         """Test driver blocklist works"""
         # Create 2 CPUs with preferences
@@ -3241,6 +3290,14 @@ class LegacyDBusNameTests(Tests):
 
     def test_amdgpu_dpm_manual(self):
         # should fail same way as test_amdgpu_dpm
+        self.test_amdgpu_dpm()
+
+    def test_action_enabled_survives_block(self):
+        # actions can't be enabled on the legacy interface
+        self.test_amdgpu_dpm()
+
+    def test_action_enabled_survives_failed_probe(self):
+        # actions can't be enabled on the legacy interface
         self.test_amdgpu_dpm()
 
     def test_amdgpu_panel_power(self):

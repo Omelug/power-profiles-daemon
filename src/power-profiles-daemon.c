@@ -457,13 +457,6 @@ save_configuration (PpdApp *data)
   g_key_file_set_string (data->config, "State", "Profile",
                          ppd_profile_to_str (data->active_profile));
 
-  for (guint i = 0; i < data->actions->len; i++) {
-    PpdAction *action = g_ptr_array_index (data->actions, i);
-    g_key_file_set_boolean (data->config, "Actions",
-                            ppd_action_get_action_name (action),
-                            ppd_action_get_active (action));
-  }
-
   g_key_file_set_boolean (data->config, "State", "battery_aware", data->battery_support);
 
   if (!g_key_file_save_to_file (data->config, data->config_path, &error))
@@ -1030,6 +1023,7 @@ static gboolean set_action_enabled (PpdApp                *data,
     PpdAction *action = g_ptr_array_index (data->actions, i);
 
     if (g_strcmp0 (ppd_action_get_action_name (action), action_name) == 0) {
+      /* the only writer of [Actions], so it holds just the user's choices */
       g_key_file_set_boolean (data->config, "Actions", action_name, active);
       restart_profile_drivers_for_default_app ();
       return TRUE;
