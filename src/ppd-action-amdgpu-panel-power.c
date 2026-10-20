@@ -19,6 +19,7 @@
 
 #define PANEL_POWER_SYSFS_NAME "amdgpu/panel_power_savings"
 #define PANEL_STATUS_SYSFS_NAME "status"
+#define PANEL_POWER_MAX_LEVEL 4
 
 /**
  * SECTION:ppd-action-amdgpu-panel-power
@@ -39,6 +40,10 @@ struct _PpdActionAmdgpuPanelPower
   GUdevClient *client;
 
   gint panel_power_saving;
+  /* configured level on battery per profile, -1 to follow the charge */
+  gint power_saver_level;
+  gint balanced_level;
+  gint performance_level;
   gboolean valid_battery;
   gboolean on_battery;
   gdouble battery_level;
@@ -144,7 +149,9 @@ ppd_action_amdgpu_panel_update_target (PpdActionAmdgpuPanelPower  *self,
   if (self->on_battery) {
     switch (self->last_profile) {
     case PPD_PROFILE_POWER_SAVER:
-      if (!self->battery_level || self->battery_level >= 50)
+      if (self->power_saver_level >= 0)
+        target = self->power_saver_level;
+      else if (!self->battery_level || self->battery_level >= 50)
         target = 0;
       else if (self->battery_level > 30)
         target = 1;
@@ -154,13 +161,18 @@ ppd_action_amdgpu_panel_update_target (PpdActionAmdgpuPanelPower  *self,
         target = 3;
       break;
     case PPD_PROFILE_BALANCED:
-      if (!self->battery_level || self->battery_level >= 30)
+      if (self->balanced_level >= 0)
+        target = self->balanced_level;
+      else if (!self->battery_level || self->battery_level >= 30)
         target = 0;
       else
         target = 1;
       break;
     case PPD_PROFILE_PERFORMANCE:
-      target = 0;
+      if (self->performance_level >= 0)
+        target = self->performance_level;
+      else
+        target = 0;
       break;
     }
   }
@@ -251,6 +263,42 @@ udev_uevent_cb (GUdevClient *client,
                              self->panel_power_saving, NULL);
 }
 
+static gint
+read_level (PpdAction  *action,
+            GKeyFile   *settings,
+            const char *key)
+{
+  g_autoptr(GError) error = NULL;
+  gint level;
+
+  level = g_key_file_get_integer (settings, ppd_action_get_action_name (action), key, &error);
+  if (error != NULL) {
+    if (!g_error_matches (error, G_KEY_FILE_ERROR, G_KEY_FILE_ERROR_GROUP_NOT_FOUND) &&
+        !g_error_matches (error, G_KEY_FILE_ERROR, G_KEY_FILE_ERROR_KEY_NOT_FOUND))
+      g_warning ("Ignoring %s: %s", key, error->message);
+    return -1;
+  }
+
+  if (level < 0 || level > PANEL_POWER_MAX_LEVEL) {
+    g_warning ("Ignoring %s=%d, levels go from 0 to %d", key, level, PANEL_POWER_MAX_LEVEL);
+    return -1;
+  }
+
+  g_debug ("Using panel power saving level %d for %s", level, key);
+  return level;
+}
+
+static void
+ppd_action_amdgpu_panel_power_load_settings (PpdAction *action,
+                                             GKeyFile  *settings)
+{
+  PpdActionAmdgpuPanelPower *self = PPD_ACTION_AMDGPU_PANEL_POWER (action);
+
+  self->power_saver_level = read_level (action, settings, "PowerSaverLevel");
+  self->balanced_level = read_level (action, settings, "BalancedLevel");
+  self->performance_level = read_level (action, settings, "PerformanceLevel");
+}
+
 static PpdProbeResult
 ppd_action_amdgpu_panel_power_probe (PpdAction *action)
 {
@@ -267,6 +315,13 @@ ppd_action_amdgpu_panel_power_finalize (GObject *object)
   G_OBJECT_CLASS (ppd_action_amdgpu_panel_power_parent_class)->finalize (object);
 }
 
+static const char * const settings_keys[] = {
+  "PowerSaverLevel",
+  "BalancedLevel",
+  "PerformanceLevel",
+  NULL,
+};
+
 static void
 ppd_action_amdgpu_panel_power_class_init (PpdActionAmdgpuPanelPowerClass *klass)
 {
@@ -282,12 +337,18 @@ ppd_action_amdgpu_panel_power_class_init (PpdActionAmdgpuPanelPowerClass *klass)
   driver_class->activate_profile = ppd_action_amdgpu_panel_power_activate_profile;
   driver_class->power_changed = ppd_action_amdgpu_panel_power_power_changed;
   driver_class->battery_changed = ppd_action_amdgpu_panel_power_battery_changed;
+  driver_class->load_settings = ppd_action_amdgpu_panel_power_load_settings;
+  driver_class->settings_keys = settings_keys;
 }
 
 static void
 ppd_action_amdgpu_panel_power_init (PpdActionAmdgpuPanelPower *self)
 {
   const gchar * const subsystem[] = { "drm", NULL };
+
+  self->power_saver_level = -1;
+  self->balanced_level = -1;
+  self->performance_level = -1;
 
   self->client = g_udev_client_new (subsystem);
   g_signal_connect_object (G_OBJECT (self->client), "uevent",

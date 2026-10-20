@@ -209,14 +209,34 @@ For more information, please refer to the [AMD P-State scaling driver documentat
 
 Laptops with integrated Radeon graphics have a dedicated hardware function
 to decrease panel power consumption in exchange for color accuracy. This
-function is used when the system is on battery and the user has selected
-the "balanced" or "power-saver" profiles.
+function is used by default when the system is on battery and the user has
+selected the "balanced" or "power-saver" profiles.
 
 This is disabled by default, but can be enabled by running:
 
 ```sh
 powerprofilesctl configure-action amdgpu_panel_power --enable
 ```
+
+The level, from 0 (off) to 4, depends on the profile and the battery charge.
+"power-saver" uses 0 at 50% and above, 1 above 30%, 2 above 20% and 3 at 20%
+and below. "balanced" uses 0 at 30% and above, then 1. "performance" uses 0.
+
+To use one level per profile whatever the charge, set it in
+`/etc/power-profiles-daemon.conf` or a drop-in (see
+[below](#multiple-driver-and-multiple-action-operations)):
+
+```ini
+[amdgpu_panel_power]
+PowerSaverLevel=4
+BalancedLevel=1
+```
+
+`PerformanceLevel` works the same way. A profile without a key keeps the
+steps above. On AC the level is 0. The levels come from UPower's battery state,
+so after `configure-battery-aware --disable` the action stops changing the
+level, and the panel keeps the last one it set. The daemon reads the levels at
+startup, so restart it after a change.
 
 ### AMDGPU Dynamic power management
 

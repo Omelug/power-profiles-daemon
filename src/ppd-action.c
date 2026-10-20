@@ -167,6 +167,16 @@ ppd_action_init (PpdAction *self)
 {
 }
 
+void
+ppd_action_load_settings (PpdAction *action,
+                          GKeyFile  *settings)
+{
+  g_return_if_fail (PPD_IS_ACTION (action));
+
+  if (PPD_ACTION_GET_CLASS (action)->load_settings)
+    PPD_ACTION_GET_CLASS (action)->load_settings (action, settings);
+}
+
 PpdProbeResult
 ppd_action_probe (PpdAction *action)
 {

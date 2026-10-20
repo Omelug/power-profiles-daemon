@@ -1392,10 +1392,9 @@ class Tests(dbusmock.DBusTestCase):
                 f"Ignoring unknown settings key BlockAction in [Daemon] in '{path}'"
             )
         )
+        # groups other than [Daemon] are checked against the actions
         self.assertTrue(
-            self.have_text_in_log(
-                f"Ignoring unknown settings group [daemon] in '{path}'"
-            )
+            self.have_text_in_log("Ignoring unknown settings group [daemon]")
         )
         self.assertTrue(self.have_text_in_log("Ignoring BlockDrivers"))
 
@@ -2417,6 +2416,121 @@ class Tests(dbusmock.DBusTestCase):
 
         # verify power saver didn't get updated for it
         self.assert_sysfs_attr_eventually_is(edp3, amdgpu_panel_power_savings, "0")
+
+    def start_amdgpu_panel_power_on_battery(self, settings, percentage):
+        """Start the daemon on battery with amdgpu_panel_power enabled"""
+        amdgpu_panel_power_savings = "amdgpu/panel_power_savings"
+        edp = self.testbed.add_device(
+            "drm",
+            "card1-eDP",
+            None,
+            ["status", "connected\n", amdgpu_panel_power_savings, "0"],
+            ["DEVTYPE", "drm_connector"],
+        )
+
+        self.create_amd_apu()
+        self.create_platform_profile()
+        self.write_settings(settings)
+
+        _, obj, _ = self.start_dbus_template(
+            "upower",
+            {"DaemonVersion": "0.99", "OnBattery": True},
+        )
+
+        def set_battery_level(level):
+            obj.SetDeviceProperties(
+                "/org/freedesktop/UPower/devices/DisplayDevice",
+                {"Percentage": dbus.Double(level, variant_level=1)},
+            )
+
+        set_battery_level(percentage)
+        self.start_daemon()
+
+        self.call_dbus_method(
+            "SetActionEnabled", GLib.Variant("(sb)", ("amdgpu_panel_power", True))
+        )
+
+        def assert_level(level):
+            self.assert_sysfs_attr_eventually_is(
+                edp, amdgpu_panel_power_savings, str(level)
+            )
+
+        return obj, set_battery_level, assert_level
+
+    def set_profile(self, profile):
+        """Set the active profile"""
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string(profile))
+
+    def test_amdgpu_panel_power_levels(self):
+        """Verify AMDGPU Panel power levels from the settings file"""
+        upowerd, set_battery_level, assert_level = (
+            self.start_amdgpu_panel_power_on_battery(
+                "[amdgpu_panel_power]\n"
+                "PowerSaverLevel=4\n"
+                "BalancedLevel=2\n"
+                "PerformanceLevel=9\n",
+                80,
+            )
+        )
+
+        self.assertFalse(self.have_text_in_log("Ignoring unknown settings group"))
+
+        # at high charge, where the steps would give 0
+        self.set_profile("power-saver")
+        assert_level(4)
+        self.set_profile("balanced")
+        assert_level(2)
+
+        # the out of range level is ignored, with a warning
+        self.set_profile("performance")
+        assert_level(0)
+        self.assertTrue(self.have_text_in_log("Ignoring PerformanceLevel=9"))
+
+        # at low charge, where the steps would give 1 and 3
+        set_battery_level(15)
+        self.set_profile("balanced")
+        assert_level(2)
+        self.set_profile("power-saver")
+        assert_level(4)
+
+        # on AC the level is 0 whatever the settings say
+        upowerd.Set("org.freedesktop.UPower", "OnBattery", False)
+        assert_level(0)
+
+    def test_amdgpu_panel_power_level_zero(self):
+        """Verify a level of 0 turns AMDGPU Panel power off"""
+        _, _, assert_level = self.start_amdgpu_panel_power_on_battery(
+            "[amdgpu_panel_power]\n"
+            "PowerSaverLevel=0\n"
+            "PerformanceLevel=1\n"
+            "PowersaverLevel=4\n"
+            "BalancedLevel=high\n"
+            "[trickle_charge]\n"
+            "Level=1\n",
+            15,
+        )
+
+        # a misspelt key and settings for an action that takes none are reported
+        self.assert_eventually(
+            lambda: self.have_text_in_log(
+                "Ignoring unknown settings key PowersaverLevel in [amdgpu_panel_power]"
+            )
+        )
+        self.assertTrue(
+            self.have_text_in_log("Ignoring settings group [trickle_charge]")
+        )
+        self.assertTrue(self.have_text_in_log("Ignoring BalancedLevel"))
+
+        # balanced's value isn't a number, so it keeps the step for 15%
+        self.set_profile("balanced")
+        assert_level(1)
+
+        # 0 is a level, not unset: the step would give 3
+        self.set_profile("power-saver")
+        assert_level(0)
+
+        self.set_profile("performance")
+        assert_level(1)
 
     def test_custom_trickle_charge_device(self):
         """Attempt to Trickle power_supply charge type, but already set to Custom"""
@@ -3734,6 +3848,14 @@ class LegacyDBusNameTests(Tests):
     def test_settings_blocked_action_cant_be_enabled(self):
         # actions can't be enabled on the legacy interface
         self.test_amdgpu_dpm()
+
+    def test_amdgpu_panel_power_levels(self):
+        # actions can't be enabled on the legacy interface
+        self.test_amdgpu_panel_power()
+
+    def test_amdgpu_panel_power_level_zero(self):
+        # actions can't be enabled on the legacy interface
+        self.test_amdgpu_panel_power()
 
     def test_amdgpu_panel_power(self):
         amdgpu_panel_power_savings = "amdgpu/panel_power_savings"

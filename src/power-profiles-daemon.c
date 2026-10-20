@@ -80,6 +80,7 @@ typedef struct {
 
   GKeyFile *config;
   char *config_path;
+  GKeyFile *settings;
 
   PolkitAuthority *auth;
 
@@ -600,10 +601,9 @@ check_settings_file (GKeyFile   *file,
   for (guint i = 0; groups[i] != NULL; i++) {
     g_auto(GStrv) keys = NULL;
 
-    if (!g_str_equal (groups[i], "Daemon")) {
-      g_warning ("Ignoring unknown settings group [%s] in '%s'", groups[i], path);
+    /* the other groups belong to actions, see check_action_settings() */
+    if (!g_str_equal (groups[i], "Daemon"))
       continue;
-    }
 
     keys = g_key_file_get_keys (file, groups[i], NULL, NULL);
     for (guint j = 0; keys != NULL && keys[j] != NULL; j++) {
@@ -1924,6 +1924,46 @@ warn_unknown_blocked (GStrv       blocked,
 }
 
 static void
+check_action_settings (PpdApp *data)
+{
+  g_auto(GStrv) groups = g_key_file_get_groups (data->settings, NULL);
+
+  for (guint i = 0; groups[i] != NULL; i++) {
+    g_auto(GStrv) keys = NULL;
+    const char * const *known_keys;
+    PpdAction *action = NULL;
+
+    if (g_str_equal (groups[i], "Daemon"))
+      continue;
+
+    for (guint j = 0; action == NULL && j < data->actions->len; j++) {
+      PpdAction *a = g_ptr_array_index (data->actions, j);
+
+      if (g_str_equal (groups[i], ppd_action_get_action_name (a)))
+        action = a;
+    }
+
+    if (action == NULL) {
+      g_warning ("Ignoring unknown settings group [%s]", groups[i]);
+      continue;
+    }
+
+    if (PPD_ACTION_GET_CLASS (action)->load_settings == NULL) {
+      g_warning ("Ignoring settings group [%s], the action takes no settings", groups[i]);
+      continue;
+    }
+
+    known_keys = PPD_ACTION_GET_CLASS (action)->settings_keys;
+
+    keys = g_key_file_get_keys (data->settings, groups[i], NULL, NULL);
+    for (guint j = 0; keys != NULL && keys[j] != NULL; j++) {
+      if (known_keys == NULL || !g_strv_contains (known_keys, keys[j]))
+        g_warning ("Ignoring unknown settings key %s in [%s]", keys[j], groups[i]);
+    }
+  }
+}
+
+static void
 start_profile_drivers (PpdApp *data)
 {
   guint i;
@@ -2021,6 +2061,8 @@ start_profile_drivers (PpdApp *data)
       g_debug ("Handling action '%s'", ppd_action_get_action_name (action));
       if (!data->was_started)
         g_ptr_array_add (known_actions, g_strdup (ppd_action_get_action_name (action)));
+      /* also for opt-in actions, which can be turned on at runtime */
+      ppd_action_load_settings (action, data->settings);
 
       if (action_blocked (data, action)) {
           ppd_action_set_active (action, FALSE);
@@ -2066,6 +2108,7 @@ start_profile_drivers (PpdApp *data)
   if (!data->was_started) {
     warn_unknown_blocked (data->debug_options->blocked_drivers, known_drivers, "driver");
     warn_unknown_blocked (data->debug_options->blocked_actions, known_actions, "action");
+    check_action_settings (data);
   }
   data->was_started = TRUE;
 
@@ -2217,6 +2260,7 @@ free_app_data (PpdApp *data)
   g_clear_pointer (&data->debug_options, debug_options_free);
   g_clear_pointer (&data->config_path, g_free);
   g_clear_pointer (&data->config, g_key_file_unref);
+  g_clear_pointer (&data->settings, g_key_file_unref);
   g_clear_pointer (&data->probed_drivers, g_ptr_array_unref);
   g_clear_pointer (&data->actions, g_ptr_array_unref);
   g_clear_object (&data->cpu_driver);
@@ -2406,7 +2450,6 @@ int main (int argc, char **argv)
   g_autoptr(DebugOptions) debug_options = g_new0 (DebugOptions, 1);
   g_autoptr(PpdApp) data = NULL;
   g_autoptr(GOptionContext) option_context = NULL;
-  g_autoptr(GKeyFile) settings = NULL;
   g_autoptr(GError) error = NULL;
   const gchar *platform_profile_subsystems[] = { "platform-profile", NULL };
 
@@ -2448,8 +2491,8 @@ int main (int argc, char **argv)
   g_signal_connect (data->platform_profile_client, "uevent",
                     G_CALLBACK (platform_profile_uevent_cb), data);
 
-  settings = load_settings ();
-  apply_settings (data->debug_options, settings);
+  data->settings = load_settings ();
+  apply_settings (data->debug_options, data->settings);
   load_configuration (data);
   ppd_app = data;
 
