@@ -82,7 +82,8 @@ panel_connected (GUdevDevice *device)
 static gboolean
 set_panel_power (PpdActionAmdgpuPanelPower *self, gint power, GError **error)
 {
-  GList *devices, *l;
+  g_autolist (GUdevDevice) devices = NULL;
+  GList *l;
 
   devices = g_udev_client_query_by_subsystem (self->client, "drm");
   if (devices == NULL) {
@@ -129,8 +130,6 @@ set_panel_power (PpdActionAmdgpuPanelPower *self, gint power, GError **error)
 
     break;
   }
-
-  g_list_free_full (devices, g_object_unref);
 
   return TRUE;
 }
