@@ -18,6 +18,10 @@
 #include <polkit/polkit.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "power-profiles-daemon-resources.h"
 #include "power-profiles-daemon.h"
@@ -527,6 +531,274 @@ load_configuration (PpdApp *data)
     g_debug ("Could not load configuration file '%s': %s", data->config_path, error->message);
   else
     g_debug ("Loaded configuration file '%s'", data->config_path);
+}
+
+static void
+merge_key_file (GKeyFile *dest,
+                GKeyFile *src)
+{
+  g_auto(GStrv) groups = g_key_file_get_groups (src, NULL);
+
+  for (guint i = 0; groups[i] != NULL; i++) {
+    g_auto(GStrv) keys = g_key_file_get_keys (src, groups[i], NULL, NULL);
+
+    for (guint j = 0; keys != NULL && keys[j] != NULL; j++) {
+      g_autofree char *value = g_key_file_get_value (src, groups[i], keys[j], NULL);
+
+      g_key_file_set_value (dest, groups[i], keys[j], value);
+    }
+  }
+}
+
+typedef enum {
+  SETTINGS_FILE_MISSING,
+  SETTINGS_FILE_REGULAR,
+  SETTINGS_FILE_MASKED,
+  SETTINGS_FILE_UNUSABLE,
+} SettingsFileType;
+
+/* Like systemd, follow symlinks, mask with the null device and skip anything
+ * else that isn't a regular file */
+static SettingsFileType
+get_settings_file_type (const char *path)
+{
+  struct stat st, null_st;
+  int saved_errno;
+
+  if (stat (path, &st) == 0) {
+    if (S_ISREG (st.st_mode))
+      return SETTINGS_FILE_REGULAR;
+    if (S_ISCHR (st.st_mode) && stat ("/dev/null", &null_st) == 0 &&
+        st.st_rdev == null_st.st_rdev)
+      return SETTINGS_FILE_MASKED;
+    g_warning ("Ignoring settings file '%s': not a regular file", path);
+    return SETTINGS_FILE_UNUSABLE;
+  }
+
+  saved_errno = errno;
+  /* ENOTDIR: a path component isn't a directory, so the file can't exist */
+  if (saved_errno == ENOENT || saved_errno == ENOTDIR) {
+    if (lstat (path, &st) != 0)
+      return SETTINGS_FILE_MISSING;
+    if (S_ISLNK (st.st_mode)) {
+      g_warning ("Ignoring settings file '%s': dangling symlink", path);
+      return SETTINGS_FILE_UNUSABLE;
+    }
+  }
+
+  g_warning ("Ignoring settings file '%s': %s", path, g_strerror (saved_errno));
+  return SETTINGS_FILE_UNUSABLE;
+}
+
+static void
+check_settings_file (GKeyFile   *file,
+                     const char *path)
+{
+  const char *const daemon_keys[] = { "BlockDrivers", "BlockActions", NULL };
+  g_auto(GStrv) groups = g_key_file_get_groups (file, NULL);
+
+  for (guint i = 0; groups[i] != NULL; i++) {
+    g_auto(GStrv) keys = NULL;
+
+    if (!g_str_equal (groups[i], "Daemon")) {
+      g_warning ("Ignoring unknown settings group [%s] in '%s'", groups[i], path);
+      continue;
+    }
+
+    keys = g_key_file_get_keys (file, groups[i], NULL, NULL);
+    for (guint j = 0; keys != NULL && keys[j] != NULL; j++) {
+      if (!g_strv_contains (daemon_keys, keys[j]))
+        g_warning ("Ignoring unknown settings key %s in [Daemon] in '%s'", keys[j], path);
+    }
+  }
+}
+
+static void
+load_settings_file (GKeyFile   *settings,
+                    const char *path)
+{
+  g_autoptr(GKeyFile) file = g_key_file_new ();
+  g_autoptr(GByteArray) contents = g_byte_array_new ();
+  g_autoptr(GError) error = NULL;
+  const char *problem = NULL;
+  guint8 buf[4096];
+  struct stat st;
+  gssize n;
+  int fd;
+
+  /* the type might have changed since get_settings_file_type(), so check the
+   * open file again, and don't let a FIFO block the open */
+  fd = open (path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+  if (fd < 0) {
+    g_warning ("Could not load settings file '%s': %s", path, g_strerror (errno));
+    return;
+  }
+
+  if (fstat (fd, &st) != 0) {
+    problem = g_strerror (errno);
+  } else if (!S_ISREG (st.st_mode)) {
+    problem = "not a regular file";
+  } else {
+    do {
+      n = read (fd, buf, sizeof (buf));
+      if (n > 0)
+        g_byte_array_append (contents, buf, n);
+    } while (n > 0 || (n < 0 && errno == EINTR));
+    if (n < 0)
+      problem = g_strerror (errno);
+  }
+  close (fd);
+
+  if (problem != NULL) {
+    g_warning ("Could not load settings file '%s': %s", path, problem);
+    return;
+  }
+  if (contents->len == 0) {
+    g_debug ("Settings file '%s' is empty", path);
+    return;
+  }
+
+  if (!g_key_file_load_from_data (file, (const char *) contents->data, contents->len,
+                                  G_KEY_FILE_NONE, &error)) {
+    g_warning ("Could not load settings file '%s': %s", path, error->message);
+    return;
+  }
+
+  g_debug ("Loaded settings file '%s'", path);
+  check_settings_file (file, path);
+  merge_key_file (settings, file);
+}
+
+static int
+compare_names (gconstpointer a,
+               gconstpointer b)
+{
+  return g_strcmp0 (*(const char **) a, *(const char **) b);
+}
+
+/* Search /etc, /run and <prefix>/lib, in that order, like systemd. Load the
+ * first power-profiles-daemon.conf found, then the *.conf files from every
+ * power-profiles-daemon.conf.d in name order. A drop-in replaces one with the
+ * same name further down the list, so /etc overrides <prefix>/lib. A key in a
+ * later file overrides the same key in an earlier one. */
+static GKeyFile *
+load_settings (void)
+{
+  g_autoptr(GHashTable) drop_ins = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+  const char *system_dirs[] = { "/etc", "/run", PPD_PREFIX "/lib" };
+  g_autoptr(GPtrArray) dirs = g_ptr_array_new_with_free_func (g_free);
+  g_autofree char **names = NULL;
+  const char *root;
+  GKeyFile *settings;
+  guint n_names;
+
+  root = g_getenv ("UMOCKDEV_DIR");
+  if (root == NULL || *root == '\0')
+    root = "/";
+  for (guint i = 0; i < G_N_ELEMENTS (system_dirs); i++)
+    g_ptr_array_add (dirs, g_build_filename (root, system_dirs[i], NULL));
+
+  settings = g_key_file_new ();
+
+  /* a main file that exists stops the search, even if it can't be used */
+  for (guint i = 0; i < dirs->len; i++) {
+    g_autofree char *path = g_build_filename (g_ptr_array_index (dirs, i),
+                                              "power-profiles-daemon.conf", NULL);
+    SettingsFileType type = get_settings_file_type (path);
+
+    if (type == SETTINGS_FILE_REGULAR)
+      load_settings_file (settings, path);
+    else if (type == SETTINGS_FILE_MASKED)
+      g_debug ("Settings file '%s' is masked", path);
+    if (type != SETTINGS_FILE_MISSING)
+      break;
+  }
+
+  for (guint i = 0; i < dirs->len; i++) {
+    g_autofree char *dir_path = g_build_filename (g_ptr_array_index (dirs, i),
+                                                  "power-profiles-daemon.conf.d", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GDir) dir = g_dir_open (dir_path, 0, &error);
+    const char *name;
+
+    if (dir == NULL) {
+      if (!g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+        g_warning ("Could not read settings directory '%s': %s", dir_path, error->message);
+      continue;
+    }
+
+    while ((name = g_dir_read_name (dir)) != NULL) {
+      g_autofree char *path = NULL;
+      SettingsFileType type;
+
+      if (name[0] == '.' || !g_str_has_suffix (name, ".conf") ||
+          g_hash_table_contains (drop_ins, name))
+        continue;
+
+      path = g_build_filename (dir_path, name, NULL);
+      type = get_settings_file_type (path);
+      /* a masked drop-in still overrides ones further down, with no path to load */
+      if (type == SETTINGS_FILE_REGULAR)
+        g_hash_table_insert (drop_ins, g_strdup (name), g_steal_pointer (&path));
+      else if (type == SETTINGS_FILE_MASKED)
+        g_hash_table_insert (drop_ins, g_strdup (name), NULL);
+    }
+  }
+
+  names = (char **) g_hash_table_get_keys_as_array (drop_ins, &n_names);
+  qsort (names, n_names, sizeof (char *), compare_names);
+
+  for (guint i = 0; i < n_names; i++) {
+    const char *path = g_hash_table_lookup (drop_ins, names[i]);
+
+    if (path != NULL)
+      load_settings_file (settings, path);
+    else
+      g_debug ("Settings drop-in '%s' is masked", names[i]);
+  }
+
+  return settings;
+}
+
+/* Add the entries of a ;-separated list, ignoring spaces around them */
+static void
+add_settings_list (GStrv      *list,
+                   GKeyFile   *settings,
+                   const char *key)
+{
+  g_auto(GStrv) values = NULL;
+  g_autoptr(GPtrArray) merged = NULL;
+  g_autoptr(GError) error = NULL;
+
+  values = g_key_file_get_string_list (settings, "Daemon", key, NULL, &error);
+  if (values == NULL) {
+    if (!g_error_matches (error, G_KEY_FILE_ERROR, G_KEY_FILE_ERROR_GROUP_NOT_FOUND) &&
+        !g_error_matches (error, G_KEY_FILE_ERROR, G_KEY_FILE_ERROR_KEY_NOT_FOUND))
+      g_warning ("Ignoring %s: %s", key, error->message);
+    return;
+  }
+
+  merged = g_ptr_array_new ();
+  for (guint i = 0; *list != NULL && (*list)[i] != NULL; i++)
+    g_ptr_array_add (merged, g_strdup ((*list)[i]));
+  for (guint i = 0; values[i] != NULL; i++) {
+    g_strstrip (values[i]);
+    if (*values[i] != '\0')
+      g_ptr_array_add (merged, g_strdup (values[i]));
+  }
+  g_ptr_array_add (merged, NULL);
+
+  g_strfreev (*list);
+  *list = (GStrv) g_ptr_array_free (g_steal_pointer (&merged), FALSE);
+}
+
+/* Entries in the settings file add to those on the command line */
+static void
+apply_settings (DebugOptions *options,
+                GKeyFile     *settings)
+{
+  add_settings_list (&options->blocked_drivers, settings, "BlockDrivers");
+  add_settings_list (&options->blocked_actions, settings, "BlockActions");
 }
 
 static void
@@ -1592,7 +1864,7 @@ action_blocked (PpdApp *app, PpdAction *action)
     blocked = g_strv_contains ((const gchar *const *) app->debug_options->blocked_actions, action_name);
 
     if (blocked) {
-      g_debug ("Action '%s' is blocked by command line", action_name);
+      g_debug ("Action '%s' is blocked", action_name);
       return TRUE;
     }
   }
@@ -1626,10 +1898,23 @@ driver_blocked (PpdApp *app, PpdDriver *driver)
 }
 
 static void
+warn_unknown_blocked (GStrv       blocked,
+                      GPtrArray  *known,
+                      const char *kind)
+{
+  for (guint i = 0; blocked != NULL && blocked[i] != NULL; i++) {
+    if (!g_ptr_array_find_with_equal_func (known, blocked[i], g_str_equal, NULL))
+      g_warning ("Ignoring unknown %s '%s' in the blocklist", kind, blocked[i]);
+  }
+}
+
+static void
 start_profile_drivers (PpdApp *data)
 {
   guint i;
   g_autoptr(GError) initial_error = NULL;
+  g_autoptr(GPtrArray) known_drivers = g_ptr_array_new_with_free_func (g_free);
+  g_autoptr(GPtrArray) known_actions = g_ptr_array_new_with_free_func (g_free);
   gboolean needs_battery_state_monitor = FALSE;
   gboolean needs_battery_change_monitor = FALSE;
   gboolean needs_suspend_monitor = FALSE;
@@ -1647,6 +1932,8 @@ start_profile_drivers (PpdApp *data)
       PpdProbeResult result;
 
       g_debug ("Handling driver '%s'", ppd_driver_get_driver_name (driver));
+      if (!data->was_started)
+        g_ptr_array_add (known_drivers, g_strdup (ppd_driver_get_driver_name (driver)));
       if (driver_blocked (data, driver)) {
         g_debug ("Driver '%s' is blocked, skipping", ppd_driver_get_driver_name (driver));
         continue;
@@ -1717,6 +2004,8 @@ start_profile_drivers (PpdApp *data)
       g_autoptr(PpdAction) action = PPD_ACTION (g_steal_pointer (&object));
 
       g_debug ("Handling action '%s'", ppd_action_get_action_name (action));
+      if (!data->was_started)
+        g_ptr_array_add (known_actions, g_strdup (ppd_action_get_action_name (action)));
 
       if (action_blocked (data, action)) {
           ppd_action_set_active (action, FALSE);
@@ -1759,6 +2048,10 @@ start_profile_drivers (PpdApp *data)
     g_warning ("Failed to activate initial profile: %s", initial_error->message);
 
   send_dbus_event (data, PROP_ALL);
+  if (!data->was_started) {
+    warn_unknown_blocked (data->debug_options->blocked_drivers, known_drivers, "driver");
+    warn_unknown_blocked (data->debug_options->blocked_actions, known_actions, "action");
+  }
   data->was_started = TRUE;
 
   if (data->debug_options->disable_upower)
@@ -2098,6 +2391,7 @@ int main (int argc, char **argv)
   g_autoptr(DebugOptions) debug_options = g_new0 (DebugOptions, 1);
   g_autoptr(PpdApp) data = NULL;
   g_autoptr(GOptionContext) option_context = NULL;
+  g_autoptr(GKeyFile) settings = NULL;
   g_autoptr(GError) error = NULL;
   const gchar *platform_profile_subsystems[] = { "platform-profile", NULL };
 
@@ -2139,6 +2433,8 @@ int main (int argc, char **argv)
   g_signal_connect (data->platform_profile_client, "uevent",
                     G_CALLBACK (platform_profile_uevent_cb), data);
 
+  settings = load_settings ();
+  apply_settings (data->debug_options, settings);
   load_configuration (data);
   ppd_app = data;
 

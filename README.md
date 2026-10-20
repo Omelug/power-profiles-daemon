@@ -261,29 +261,61 @@ battery and on AC alike.
 ## Multiple driver and multiple action operations
 
 Power-profiles daemon will load all supported drivers and actions by default.
-If you have a problem with a given driver or action, you can disable it by
-using `--block-action` or `--block-driver` with the name of the driver or action you want to disable
-in the environment that launches the daemon (such as the systemd unit file).
+If you have a problem with a given driver or action, you can block it in
+`/etc/power-profiles-daemon.conf`:
 
-For example to edit the unit:
-
-```sh
-sudo systemctl edit power-profiles-daemon.service
+```ini
+[Daemon]
+BlockDrivers=platform_profile
+BlockActions=trickle_charge
 ```
 
-Then modify the ExecStart line in the drop-in file:
+Both keys take a list separated by `;`. The daemon ignores spaces around each
+name.
 
-```text
-[Service]
-ExecStart=
-ExecStart=/usr/libexec/power-profiles-daemon --block-action=FOO
-```
+The daemon looks in `/etc`, `/run` and `<prefix>/lib`, in that order, as systemd
+does. `<prefix>` is the install prefix, so a build configured with
+`--prefix=/usr` reads `/usr/lib`. The daemon reads the first
+`power-profiles-daemon.conf` it finds, then every file ending in `.conf` in each
+`power-profiles-daemon.conf.d/` directory, in name order. A key in a later file
+replaces the same key in an earlier one.
 
-Then restart the service:
+Distributions should put their defaults in `<prefix>/lib` and leave `/etc` to
+the administrator. A drop-in replaces any drop-in with the same name further
+down the list, so one in `/etc` overrides a distribution's file of the same name
+in `<prefix>/lib`. An empty file or a symlink to `/dev/null` masks a drop-in or
+a main file further down the list.
+
+The daemon skips names that start with a dot. It also skips drop-ins that
+aren't regular files, with a warning, and a skipped drop-in masks nothing. A
+regular drop-in that can't be read or parsed gets a warning but still hides one
+with the same name further down the list. A main file that exists but can't be
+used, even one that isn't a regular file, also gets a warning and still counts
+as found. So a broken main file in `/etc` doesn't fall back to the one in
+`<prefix>/lib`.
+
+Unknown groups and keys get a warning as well, and so do blocked names that
+match no driver or action. Check the log if a setting seems to have no effect.
+
+The daemon reads these files once, at startup. Restart it after a change:
 
 ```sh
 sudo systemctl try-restart power-profiles-daemon.service
 ```
+
+To block a driver or an action for a single run, for example to check whether
+it causes a problem, start the daemon by hand with `--block-driver` or
+`--block-action`. Each takes one name and can be repeated:
+
+```sh
+sudo /usr/libexec/power-profiles-daemon -r --block-driver=platform_profile --block-action=trickle_charge
+```
+
+`-r` replaces the running instance. The options add to what the files block,
+and they last until the daemon stops. systemd doesn't restart the service
+afterwards, but the next client that talks to the daemon, such as
+`powerprofilesctl`, starts it again. The path differs between distributions:
+`systemctl cat power-profiles-daemon` shows yours on the `ExecStart=` line.
 
 ## Testing
 

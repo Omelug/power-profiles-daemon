@@ -63,6 +63,8 @@ class Tests(dbusmock.DBusTestCase):
     PP = "org.freedesktop.UPower.PowerProfiles"
     PP_PATH = "/org/freedesktop/UPower/PowerProfiles"
     PP_INTERFACE = "org.freedesktop.UPower.PowerProfiles"
+    # where the build reads vendor settings, relative to the test root
+    VENDOR_DIR = os.path.join(os.getenv("PPD_PREFIX", "/usr").lstrip("/"), "lib")
 
     @classmethod
     def setUpClass(cls):
@@ -307,6 +309,15 @@ class Tests(dbusmock.DBusTestCase):
         return os.path.getmtime(
             self.testbed.get_root_dir() + "/" + device + "/" + attribute
         )
+
+    def write_settings(self, contents, drop_in=None, directory="etc"):
+        """Write power-profiles-daemon.conf, or the drop-in named drop_in"""
+        path = os.path.join(self.testbed.get_root_dir(), directory)
+        if drop_in:
+            path = os.path.join(path, "power-profiles-daemon.conf.d")
+        os.makedirs(path, exist_ok=True)
+        path = os.path.join(path, drop_in or "power-profiles-daemon.conf")
+        self.write_file_contents(path, contents)
 
     def write_file_contents(self, path, contents):
         """Set the contents of a file"""
@@ -1126,6 +1137,317 @@ class Tests(dbusmock.DBusTestCase):
             ["--block-driver", "amd_pstate", "--block-driver", "platform_profile"]
         )
         # Verify that only placeholder is loaded
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(len(profiles), 2)
+        self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
+
+    def test_settings_action_blocklist(self):
+        """Test blocking an action in the settings file"""
+        self.write_settings("[Daemon]\nBlockActions=foo; trickle_charge ;\n")
+        self.start_daemon()
+        self.assert_action_disabled("trickle_charge")
+
+    def test_settings_malformed(self):
+        """Test that a malformed main file is skipped but hides later ones"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n", directory=self.VENDOR_DIR
+        )
+        self.write_settings("not a key file\n")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.assertTrue(self.have_text_in_log("Could not load settings file"))
+
+    def test_settings_drop_in(self):
+        """Test that a drop-in overrides the settings file"""
+        self.write_settings("[Daemon]\nBlockActions=trickle_charge\n")
+        self.write_settings("[Daemon]\nBlockActions=\n", "50-unblock.conf")
+        self.write_settings("[Daemon]\nBlockActions=trickle_charge\n", "ignored")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+
+    def test_settings_hidden_drop_in(self):
+        """Test that a drop-in whose name starts with a dot is skipped"""
+        self.write_settings("[Daemon]\nBlockActions=trickle_charge\n", ".hidden.conf")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+
+    def test_settings_drop_in_order(self):
+        """Test that drop-ins load in name order across directories"""
+        self.write_settings("[Daemon]\nBlockActions=\n", "10-unblock.conf")
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n",
+            "50-block.conf",
+            directory=self.VENDOR_DIR,
+        )
+        self.write_settings("[Daemon]\nBlockActions=\n", "90-unblock.conf")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.stop_daemon(delete_profile=True)
+
+        os.remove(
+            os.path.join(
+                self.testbed.get_root_dir(),
+                "etc",
+                "power-profiles-daemon.conf.d",
+                "90-unblock.conf",
+            )
+        )
+        self.start_daemon()
+        self.assert_action_disabled("trickle_charge")
+
+    def test_settings_vendor(self):
+        """Test the order of the settings directories"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n", directory=self.VENDOR_DIR
+        )
+        self.start_daemon()
+        self.assert_action_disabled("trickle_charge")
+        self.stop_daemon(delete_profile=True)
+
+        # a main file in /run replaces the vendor one
+        self.write_settings("[Daemon]\n", directory="run")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.stop_daemon(delete_profile=True)
+
+        # and so does one in /etc
+        self.write_settings("[Daemon]\n")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.stop_daemon(delete_profile=True)
+
+        # a vendor drop-in applies on top of the main file
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n",
+            "50-vendor.conf",
+            directory=self.VENDOR_DIR,
+        )
+        self.start_daemon()
+        self.assert_action_disabled("trickle_charge")
+        self.stop_daemon(delete_profile=True)
+
+        # a runtime drop-in of the same name hides it
+        self.write_settings("", "50-vendor.conf", directory="run")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.stop_daemon(delete_profile=True)
+
+        # and /etc goes before /run
+        self.write_settings("[Daemon]\nBlockActions=trickle_charge\n", "50-vendor.conf")
+        self.start_daemon()
+        self.assert_action_disabled("trickle_charge")
+
+    def test_settings_dev_null_mask(self):
+        """Test that a symlink to /dev/null masks a drop-in"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n",
+            "50-vendor.conf",
+            directory=self.VENDOR_DIR,
+        )
+        drop_in_dir = os.path.join(
+            self.testbed.get_root_dir(), "etc", "power-profiles-daemon.conf.d"
+        )
+        os.makedirs(drop_in_dir)
+        os.symlink("/dev/null", os.path.join(drop_in_dir, "50-vendor.conf"))
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.assertFalse(self.have_text_in_log("Could not load settings file"))
+
+    def test_settings_relative_dev_null_mask(self):
+        """Test that a relative symlink to /dev/null masks a drop-in"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n",
+            "50-vendor.conf",
+            directory=self.VENDOR_DIR,
+        )
+        drop_in_dir = os.path.join(
+            self.testbed.get_root_dir(), "etc", "power-profiles-daemon.conf.d"
+        )
+        os.makedirs(drop_in_dir)
+        os.symlink(
+            os.path.relpath("/dev/null", drop_in_dir),
+            os.path.join(drop_in_dir, "50-vendor.conf"),
+        )
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.assertFalse(self.have_text_in_log("Ignoring settings file"))
+
+    def test_settings_main_file_dev_null_mask(self):
+        """Test that a main file linked to /dev/null masks the vendor one"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n", directory=self.VENDOR_DIR
+        )
+        etc = os.path.join(self.testbed.get_root_dir(), "etc")
+        os.makedirs(etc)
+        os.symlink("/dev/null", os.path.join(etc, "power-profiles-daemon.conf"))
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.assertFalse(self.have_text_in_log("Ignoring settings file"))
+        self.assertFalse(self.have_text_in_log("Could not load settings file"))
+
+    def test_settings_dangling_drop_in(self):
+        """Test that a dangling drop-in link is reported and masks nothing"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n",
+            "50-vendor.conf",
+            directory=self.VENDOR_DIR,
+        )
+        drop_in_dir = os.path.join(
+            self.testbed.get_root_dir(), "etc", "power-profiles-daemon.conf.d"
+        )
+        os.makedirs(drop_in_dir)
+        os.symlink("missing.conf", os.path.join(drop_in_dir, "50-vendor.conf"))
+        self.start_daemon()
+        self.assert_action_disabled("trickle_charge")
+        self.assertTrue(self.have_text_in_log("dangling symlink"))
+
+    def test_settings_not_regular(self):
+        """Test that a FIFO drop-in is skipped and doesn't mask another"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n",
+            "50-vendor.conf",
+            directory=self.VENDOR_DIR,
+        )
+        drop_in_dir = os.path.join(
+            self.testbed.get_root_dir(), "etc", "power-profiles-daemon.conf.d"
+        )
+        os.makedirs(drop_in_dir)
+        os.mkfifo(os.path.join(drop_in_dir, "50-vendor.conf"))
+        self.start_daemon()
+        self.assert_action_disabled("trickle_charge")
+        self.assertTrue(self.have_text_in_log("not a regular file"))
+
+    def test_settings_dangling_main_file(self):
+        """Test that a dangling main file link doesn't fall back to the vendor one"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n", directory=self.VENDOR_DIR
+        )
+        etc = os.path.join(self.testbed.get_root_dir(), "etc")
+        os.makedirs(etc)
+        os.symlink("missing.conf", os.path.join(etc, "power-profiles-daemon.conf"))
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.assertTrue(self.have_text_in_log("dangling symlink"))
+
+    def test_settings_drop_in_dir_not_a_directory(self):
+        """Test that a file where the drop-in directory should be is reported"""
+        etc = os.path.join(self.testbed.get_root_dir(), "etc")
+        os.makedirs(etc)
+        self.write_file_contents(os.path.join(etc, "power-profiles-daemon.conf.d"), "")
+        self.start_daemon()
+        self.assertTrue(self.have_text_in_log("Could not read settings directory"))
+
+    def test_settings_broken_drop_in(self):
+        """Test that a drop-in that can't be parsed still hides the vendor one"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n",
+            "50-vendor.conf",
+            directory=self.VENDOR_DIR,
+        )
+        self.write_settings("not a key file\n", "50-vendor.conf")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.assertTrue(self.have_text_in_log("Could not load settings file"))
+
+    def test_settings_main_file_not_regular(self):
+        """Test that a main file that isn't a regular file stops the search"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n", directory=self.VENDOR_DIR
+        )
+        os.makedirs(
+            os.path.join(
+                self.testbed.get_root_dir(), "etc", "power-profiles-daemon.conf"
+            )
+        )
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.assertTrue(self.have_text_in_log("not a regular file"))
+
+    def test_settings_empty_main_file(self):
+        """Test that an empty main file masks the vendor one"""
+        self.write_settings(
+            "[Daemon]\nBlockActions=trickle_charge\n", directory=self.VENDOR_DIR
+        )
+        self.write_settings("")
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        self.assertTrue(self.have_text_in_log("is empty"))
+
+    def test_settings_unknown(self):
+        """Test that unknown settings and bad values are reported"""
+        self.write_settings(
+            "[Daemon]\n"
+            "BlockAction=trickle_charge\n"
+            "BlockDrivers=a\\qb\n"
+            "[daemon]\n"
+            "BlockActions=trickle_charge\n"
+        )
+        self.start_daemon()
+        self.assert_action_enabled("trickle_charge")
+        path = os.path.join(
+            self.testbed.get_root_dir(), "etc", "power-profiles-daemon.conf"
+        )
+        self.assertTrue(
+            self.have_text_in_log(
+                f"Ignoring unknown settings key BlockAction in [Daemon] in '{path}'"
+            )
+        )
+        self.assertTrue(
+            self.have_text_in_log(
+                f"Ignoring unknown settings group [daemon] in '{path}'"
+            )
+        )
+        self.assertTrue(self.have_text_in_log("Ignoring BlockDrivers"))
+
+    def test_settings_unknown_blocked_name(self):
+        """Test that blocked names that match nothing are reported"""
+        self.write_settings(
+            "[Daemon]\nBlockDrivers=platform-profile\nBlockActions=trickle-charge\n"
+        )
+        self.start_daemon()
+        self.assert_eventually(
+            lambda: self.have_text_in_log(
+                "Ignoring unknown driver 'platform-profile' in the blocklist"
+            )
+        )
+        self.assert_eventually(
+            lambda: self.have_text_in_log(
+                "Ignoring unknown action 'trickle-charge' in the blocklist"
+            )
+        )
+
+    def test_settings_known_blocked_name_after_restart(self):
+        """Test that a blocked name that exists isn't reported after a restart"""
+        self.write_settings("[Daemon]\nBlockActions=trickle_charge\n")
+        self.start_daemon()
+        self.call_dbus_method(
+            "SetActionEnabled", GLib.Variant("(sb)", ("trickle_charge", False))
+        )
+        self.assert_eventually(
+            lambda: self.count_text_in_log("Handling action 'trickle_charge'") >= 2
+        )
+        self.assertFalse(self.have_text_in_log("in the blocklist"))
+
+    def test_settings_add_to_command_line(self):
+        """Test that the settings file adds to the command line blocklist"""
+        dir1 = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/policy0/"
+        )
+        os.makedirs(dir1)
+        self.write_file_contents(os.path.join(dir1, "scaling_governor"), "powersave\n")
+        self.write_file_contents(
+            os.path.join(dir1, "energy_performance_preference"), "performance\n"
+        )
+        pstate_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/amd_pstate"
+        )
+        os.makedirs(pstate_dir)
+        self.write_file_contents(os.path.join(pstate_dir, "status"), "active\n")
+        self.create_platform_profile()
+
+        self.write_settings("[Daemon]\nBlockDrivers=platform_profile\n")
+        self.start_daemon(["--block-driver", "amd_pstate"])
+
         profiles = self.get_dbus_property("Profiles")
         self.assertEqual(len(profiles), 2)
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
@@ -3415,6 +3737,10 @@ class LegacyDBusNameTests(Tests):
                 "SetActionEnabled", GLib.Variant("(sb)", ("amdgpu_panel_power", True))
             )
         self.assertIn("UnknownMethod", str(error.exception))
+
+    def test_settings_known_blocked_name_after_restart(self):
+        # actions can't be enabled or disabled on the legacy interface
+        self.test_amdgpu_dpm()
 
 
 if __name__ == "__main__":

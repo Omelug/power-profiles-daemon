@@ -1,6 +1,7 @@
 envs = environment()
 envs.set('PPD_TEST_VERBOSE', 'true')
 envs.set ('top_builddir', meson.project_build_root())
+envs.set('PPD_PREFIX', prefix)
 
 unittest_inspector = find_program('unittest_inspector.py')
 integration_tests = files('integration_test.py')
