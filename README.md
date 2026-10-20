@@ -271,7 +271,8 @@ BlockActions=trickle_charge
 ```
 
 Both keys take a list separated by `;`. The daemon ignores spaces around each
-name.
+name. A blocked action can't be turned on with `powerprofilesctl
+configure-action` until the block is removed.
 
 The daemon looks in `/etc`, `/run` and `<prefix>/lib`, in that order, as systemd
 does. `<prefix>` is the install prefix, so a build configured with

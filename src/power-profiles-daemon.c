@@ -1290,6 +1290,24 @@ handle_set_property (GDBusConnection  *connection,
   return FALSE;
 }
 
+/* blocked by --block-action or BlockActions */
+static gboolean
+action_name_blocked (PpdApp     *app,
+                     const char *action_name)
+{
+  return app->debug_options->blocked_actions != NULL &&
+         g_strv_contains ((const gchar *const *) app->debug_options->blocked_actions, action_name);
+}
+
+/* blocked by --block-driver or BlockDrivers */
+static gboolean
+driver_name_blocked (PpdApp     *app,
+                     const char *driver_name)
+{
+  return app->debug_options->blocked_drivers != NULL &&
+         g_strv_contains ((const gchar *const *) app->debug_options->blocked_drivers, driver_name);
+}
+
 static gboolean set_action_enabled (PpdApp                *data,
                                     GVariant              *parameters,
                                     GError                **error)
@@ -1303,6 +1321,12 @@ static gboolean set_action_enabled (PpdApp                *data,
     PpdAction *action = g_ptr_array_index (data->actions, i);
 
     if (g_strcmp0 (ppd_action_get_action_name (action), action_name) == 0) {
+      if (active && action_name_blocked (data, action_name)) {
+        g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+                     "Action '%s' is blocked by the daemon's settings or command line",
+                     action_name);
+        return FALSE;
+      }
       /* the only writer of [Actions], so it holds just the user's choices */
       g_key_file_set_boolean (data->config, "Actions", action_name, active);
       restart_profile_drivers_for_default_app ();
@@ -1858,15 +1882,9 @@ action_blocked (PpdApp *app, PpdAction *action)
   g_autoptr(GError) error = NULL;
   gboolean blocked;
 
-  if (app->debug_options->blocked_actions != NULL &&
-      g_strv_length (app->debug_options->blocked_actions) != 0) {
-
-    blocked = g_strv_contains ((const gchar *const *) app->debug_options->blocked_actions, action_name);
-
-    if (blocked) {
-      g_debug ("Action '%s' is blocked", action_name);
-      return TRUE;
-    }
+  if (action_name_blocked (app, action_name)) {
+    g_debug ("Action '%s' is blocked", action_name);
+    return TRUE;
   }
 
   blocked = !g_key_file_get_boolean (app->config, "Actions", action_name, &error);
@@ -1888,10 +1906,7 @@ driver_blocked (PpdApp *app, PpdDriver *driver)
   const gchar *driver_name = ppd_driver_get_driver_name (driver);
   gboolean blocked;
 
-  if (app->debug_options->blocked_drivers == NULL || g_strv_length (app->debug_options->blocked_drivers) == 0)
-    return FALSE;
-
-  blocked = g_strv_contains ((const gchar *const *) app->debug_options->blocked_drivers, driver_name);
+  blocked = driver_name_blocked (app, driver_name);
   if (blocked)
     g_debug ("Driver '%s' is blocked", driver_name);
   return blocked;

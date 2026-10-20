@@ -63,7 +63,8 @@
 
         This sets a particular action to be enabled or disabled. The daemon
         will only allow the action to be executed on power state changes if
-        it is enabled.
+        it is enabled. Enabling an action fails if the daemon's command
+        line or settings block it.
     -->
     <method name="SetActionEnabled">
       <arg name="action" type="s" direction="in"/>

@@ -1399,6 +1399,23 @@ class Tests(dbusmock.DBusTestCase):
         )
         self.assertTrue(self.have_text_in_log("Ignoring BlockDrivers"))
 
+    def test_settings_blocked_action_cant_be_enabled(self):
+        """Test that SetActionEnabled can't turn on a blocked action"""
+        self.create_amd_apu()
+        self.write_settings("[Daemon]\nBlockActions=amdgpu_dpm\n")
+        self.start_daemon()
+        with self.assertRaises(gi.repository.GLib.GError) as error:
+            self.call_dbus_method(
+                "SetActionEnabled", GLib.Variant("(sb)", ("amdgpu_dpm", True))
+            )
+        self.assertIn("is blocked", str(error.exception))
+        self.assert_action_disabled("amdgpu_dpm")
+
+        # disabling it is still accepted
+        self.call_dbus_method(
+            "SetActionEnabled", GLib.Variant("(sb)", ("amdgpu_dpm", False))
+        )
+
     def test_settings_unknown_blocked_name(self):
         """Test that blocked names that match nothing are reported"""
         self.write_settings(
@@ -3711,6 +3728,10 @@ class LegacyDBusNameTests(Tests):
         self.test_amdgpu_dpm()
 
     def test_action_enabled_survives_failed_probe(self):
+        # actions can't be enabled on the legacy interface
+        self.test_amdgpu_dpm()
+
+    def test_settings_blocked_action_cant_be_enabled(self):
         # actions can't be enabled on the legacy interface
         self.test_amdgpu_dpm()
 
