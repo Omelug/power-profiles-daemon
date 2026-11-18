@@ -378,6 +378,27 @@ class Tests(dbusmock.DBusTestCase):
             "low-power balanced performance\n",
         )
 
+    def create_class_platform_profile(
+        self, choices=("low-power balanced performance",), profile="balanced"
+    ):
+        """Platform profile class devices, one per entry in choices"""
+        for i, device_choices in enumerate(choices):
+            dev_dir = os.path.join(
+                self.testbed.get_root_dir(),
+                f"sys/class/platform-profile/platform-profile-{i}/",
+            )
+            os.makedirs(dev_dir, exist_ok=True)
+            self.write_file_contents(os.path.join(dev_dir, "name"), f"test{i}\n")
+            self.write_file_contents(os.path.join(dev_dir, "profile"), f"{profile}\n")
+            self.write_file_contents(
+                os.path.join(dev_dir, "choices"), f"{device_choices}\n"
+            )
+
+    def read_class_platform_profile(self, index):
+        return self.read_sysfs_file(
+            f"sys/class/platform-profile/platform-profile-{index}/profile"
+        )
+
     def create_custom_platform_profile(self):
         acpi_dir = os.path.join(self.testbed.get_root_dir(), "sys/firmware/acpi/")
         os.makedirs(acpi_dir, exist_ok=True)
@@ -2187,6 +2208,157 @@ class Tests(dbusmock.DBusTestCase):
         # Firmware or a hotkey picks balanced-performance behind our back
         self.write_file_contents(platform_profile, "balanced-performance\n")
         self.assert_dbus_property_eventually_is("ActiveProfile", "balanced")
+
+    def test_class_platform_profile(self):
+        """The platform profile class device is used without the ACPI files"""
+
+        self.create_class_platform_profile()
+        self.start_daemon()
+
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(len(profiles), 3)
+        self.assertEqual(profiles[0]["PlatformDriver"], "platform_profile")
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assertEqual(self.read_class_platform_profile(0), b"performance")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.assertEqual(self.read_class_platform_profile(0), b"low-power")
+
+        self.stop_daemon()
+
+    def test_class_platform_profile_over_acpi(self):
+        """The class devices are used, not the ACPI aggregate, when both exist"""
+
+        self.create_platform_profile()
+        self.create_class_platform_profile()
+        self.start_daemon()
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.assertEqual(self.read_class_platform_profile(0), b"low-power")
+        self.assertEqual(
+            self.read_sysfs_file("sys/firmware/acpi/platform_profile"),
+            b"performance",
+        )
+
+        self.stop_daemon()
+
+    def test_class_platform_profile_multiple(self):
+        """Every class device is written, each with its own choices"""
+
+        self.create_class_platform_profile(
+            choices=(
+                "low-power balanced performance",
+                "quiet balanced performance",
+                "balanced performance",
+                "quiet custom",
+            )
+        )
+        self.start_daemon()
+
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(len(profiles), 3)
+        self.assertEqual(profiles[0]["PlatformDriver"], "platform_profile")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        # The third has no low-power profile and stays balanced; the fourth
+        # has no balanced or performance profile and is left alone.
+        self.assertEqual(
+            [self.read_class_platform_profile(i) for i in range(4)],
+            [b"low-power", b"quiet", b"balanced", b"balanced"],
+        )
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assertEqual(
+            [self.read_class_platform_profile(i) for i in range(4)],
+            [b"performance", b"performance", b"performance", b"balanced"],
+        )
+
+        self.stop_daemon()
+
+    def test_class_platform_profile_external_change(self):
+        """A change on one class device becomes the profile and syncs the others"""
+
+        self.create_class_platform_profile(
+            choices=(
+                "low-power balanced performance",
+                "quiet balanced performance",
+            )
+        )
+        self.start_daemon()
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+
+        self.write_sysfs_file(
+            "sys/class/platform-profile/platform-profile-1/profile", "quiet\n"
+        )
+        self.assert_dbus_property_eventually_is("ActiveProfile", "power-saver")
+        self.assert_eventually(
+            lambda: self.read_class_platform_profile(0) == b"low-power"
+        )
+
+        self.write_sysfs_file(
+            "sys/class/platform-profile/platform-profile-0/profile", "performance\n"
+        )
+        self.assert_dbus_property_eventually_is("ActiveProfile", "performance")
+        self.assert_eventually(
+            lambda: self.read_class_platform_profile(1) == b"performance"
+        )
+
+        self.stop_daemon()
+
+    def test_class_platform_profile_deferred(self):
+        """Class devices without balanced and performance defer the probe"""
+
+        self.create_class_platform_profile(choices=("quiet custom", "quiet custom"))
+        self.start_daemon()
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
+
+        dev_dir = "sys/class/platform-profile/platform-profile-1/"
+        self.write_sysfs_file(dev_dir + "choices", "quiet balanced performance\n")
+        self.write_sysfs_file(dev_dir + "profile", "performance\n")
+        self.assert_eventually(
+            lambda: self.get_dbus_property("Profiles")[0]["PlatformDriver"]
+            == "platform_profile"
+        )
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.assertEqual(self.read_class_platform_profile(1), b"quiet")
+        self.assertEqual(self.read_class_platform_profile(0), b"balanced")
+
+        self.stop_daemon()
+
+    def test_class_platform_profile_rollback(self):
+        """A failed write puts back the class devices that did switch"""
+
+        self.create_class_platform_profile(
+            choices=(
+                "low-power balanced performance",
+                "quiet balanced performance",
+            )
+        )
+        self.start_daemon()
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+
+        self.change_immutable(
+            os.path.join(
+                self.testbed.get_root_dir(),
+                "sys/class/platform-profile/platform-profile-1/profile",
+            ),
+            True,
+        )
+        with self.assertRaises(GLib.GError):
+            self.set_dbus_property(
+                "ActiveProfile", GLib.Variant.new_string("power-saver")
+            )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+        self.assertEqual(
+            [self.read_class_platform_profile(i) for i in range(2)],
+            [b"performance", b"performance"],
+        )
+
+        self.stop_daemon()
 
     def test_custom_acpi_platform_profile(self):
         self.create_custom_platform_profile()
