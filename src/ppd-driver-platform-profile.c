@@ -102,7 +102,7 @@ acpi_platform_profile_value_to_profile (const char *str)
     return PPD_PROFILE_PERFORMANCE;
 
   g_debug ("Unhandled ACPI platform profile '%s'", str);
-  g_return_val_if_reached (PPD_PROFILE_UNSET);
+  return PPD_PROFILE_UNSET;
 }
 
 static PpdProfile
@@ -232,7 +232,9 @@ acpi_platform_profile_changed (GFileMonitor      *monitor,
 
   g_return_if_fail (event_type != G_FILE_MONITOR_EVENT_DELETED);
 
-  if (event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
+  /* sysfs_notify() reports a modification without a close-write event. */
+  if (event_type == G_FILE_MONITOR_EVENT_CHANGED ||
+      event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
     update_acpi_platform_profile_state (self);
 }
 
@@ -276,7 +278,7 @@ ppd_driver_platform_profile_activate_profile (PpdDriver                   *drive
   g_signal_handler_unblock (G_OBJECT (self->acpi_platform_profile_mon), self->acpi_platform_profile_changed_id);
 
   g_debug ("Successfully switched to profile %s", ppd_profile_to_str (profile));
-  self->acpi_platform_profile = profile;
+  self->acpi_platform_profile = acpi_platform_profile_value_to_profile (platform_profile_value);
   return TRUE;
 }
 
@@ -318,9 +320,12 @@ ppd_driver_platform_profile_probe (PpdDriver  *driver)
 
   acpi_platform_profile = g_file_new_for_path (platform_profile_path);
   self->acpi_platform_profile_mon = g_file_monitor (acpi_platform_profile,
-                                                    G_FILE_MONITOR_NONE,
+                                                    G_FILE_MONITOR_WATCH_HARD_LINKS,
                                                     NULL,
                                                     NULL);
+  if (!self->acpi_platform_profile_mon)
+    return PPD_PROBE_RESULT_FAIL;
+  g_file_monitor_set_rate_limit (self->acpi_platform_profile_mon, 0);
   self->acpi_platform_profile_changed_id =
     g_signal_connect (G_OBJECT (self->acpi_platform_profile_mon), "changed",
                       G_CALLBACK (acpi_platform_profile_changed), self);

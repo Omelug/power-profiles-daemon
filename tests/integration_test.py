@@ -2060,6 +2060,32 @@ class Tests(dbusmock.DBusTestCase):
         # self.set_dbus_property('ActiveProfile', GLib.Variant.new_string('performance'))
         # self.assert_sysfs_attr_eventually_is(fastcharge, "charge_type", "Fast")
 
+    def test_platform_profile_hotkey(self):
+        self.create_platform_profile()
+        self.write_sysfs_file(
+            "sys/firmware/acpi/platform_profile_choices", "balanced performance\n"
+        )
+        path = os.path.join(
+            self.testbed.get_root_dir(), "sys/firmware/acpi/platform_profile"
+        )
+        alias = os.path.join(self.testbed.get_root_dir(), "firmware-profile")
+        os.link(path, alias)
+        self.start_daemon()
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.assert_eventually(
+            lambda: self.changed_properties.get("ActiveProfile") == "power-saver",
+            keep_checking=200,
+        )
+
+        # Modify the watched inode without closing a writer in the watched directory.
+        with open(alias, "r+b", buffering=0) as firmware:
+            for profile in ("performance", "balanced"):
+                os.pwrite(firmware.fileno(), profile.ljust(11).encode() + b"\n", 0)
+                self.assert_dbus_property_eventually_is(
+                    "ActiveProfile", profile, timeout=700
+                )
+
     def test_platform_driver_late_load(self):
         """Test that we can handle the platform_profile driver getting loaded late"""
         self.create_empty_platform_profile()
