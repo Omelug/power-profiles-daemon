@@ -1414,6 +1414,70 @@ class Tests(dbusmock.DBusTestCase):
         self.assert_file_eventually_contains(scaling_governor, "powersave")
         self.assert_file_eventually_contains(boost, "0")
 
+    # pylint: disable=too-many-statements
+    def test_amd_pstate_global_boost_disabled(self):
+        """AMD P-State driver skips per-policy boost when global boost is disabled"""
+
+        cpufreq_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
+        )
+        dir1 = os.path.join(cpufreq_dir, "policy0/")
+        os.makedirs(dir1)
+        self.write_file_contents(os.path.join(dir1, "boost"), "0\n")
+        self.write_file_contents(os.path.join(dir1, "scaling_governor"), "powersave\n")
+        self.write_file_contents(
+            os.path.join(dir1, "energy_performance_preference"), "performance\n"
+        )
+        dir2 = os.path.join(cpufreq_dir, "policy1/")
+        os.makedirs(dir2)
+        self.write_file_contents(os.path.join(dir2, "boost"), "0\n")
+        self.write_file_contents(os.path.join(dir2, "scaling_governor"), "powersave\n")
+        self.write_file_contents(
+            os.path.join(dir2, "energy_performance_preference"), "performance\n"
+        )
+
+        global_boost = os.path.join(cpufreq_dir, "boost")
+        self.write_file_contents(global_boost, "0\n")
+
+        pstate_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/amd_pstate"
+        )
+        os.makedirs(pstate_dir)
+        self.write_file_contents(os.path.join(pstate_dir, "status"), "active\n")
+
+        self.start_daemon()
+
+        energy_prefs = os.path.join(dir2, "energy_performance_preference")
+        scaling_governor = os.path.join(dir2, "scaling_governor")
+        boost = os.path.join(dir2, "boost")
+
+        self.assert_file_eventually_contains(energy_prefs, "balance_performance")
+        self.assert_file_eventually_contains(scaling_governor, "powersave")
+        self.assert_file_eventually_contains(boost, "0\n")
+        self.assert_file_eventually_contains(global_boost, "0\n")
+
+        # Set performance mode while global boost is disabled
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+
+        self.assert_file_eventually_contains(energy_prefs, "performance")
+        self.assert_file_eventually_contains(scaling_governor, "performance")
+        self.assert_file_eventually_contains(boost, "0\n")
+        self.assert_file_eventually_contains(global_boost, "0\n")
+
+        # Re-enable global boost and switch profiles
+        self.write_file_contents(global_boost, "1\n")
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+
+        self.assert_file_eventually_contains(energy_prefs, "balance_performance")
+        self.assert_file_eventually_contains(scaling_governor, "powersave")
+        self.assert_file_eventually_contains(boost, "1")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+        self.assert_file_eventually_contains(boost, "0")
+
     def create_cpufreq_boost(self, *scaling_drivers):
         cpufreq_dir = os.path.join(
             self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"

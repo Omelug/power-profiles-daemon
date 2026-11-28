@@ -16,6 +16,7 @@
 #include "ppd-driver-amd-pstate.h"
 
 #define CPUFREQ_POLICY_DIR "/sys/devices/system/cpu/cpufreq/"
+#define CPUFREQ_BOOST_PATH "/sys/devices/system/cpu/cpufreq/boost"
 #define PSTATE_STATUS_PATH "/sys/devices/system/cpu/amd_pstate/status"
 
 struct _PpdDriverAmdPstate
@@ -194,8 +195,11 @@ apply_pref_to_devices (GPtrArray   *devices,
   const char *gov_pref;
   const char *cpb_pref;
   const char *min_freq;
+  gboolean global_boost_enabled = TRUE;
   g_autofree char *status = NULL;
   g_autofree char *pstate_status_path = NULL;
+  g_autofree char *global_boost_path = NULL;
+  g_autofree char *global_boost = NULL;
 
   if (profile == PPD_PROFILE_UNSET)
     return TRUE;
@@ -207,6 +211,15 @@ apply_pref_to_devices (GPtrArray   *devices,
   if (g_strcmp0 (status, "active") != 0) {
     g_warning ("AMD P-State is not in active mode");
     return TRUE;
+  }
+
+  global_boost_path = ppd_utils_get_sysfs_path (CPUFREQ_BOOST_PATH);
+  if (g_file_get_contents (global_boost_path, &global_boost, NULL, NULL)) {
+    global_boost = g_strchomp (global_boost);
+    if (g_strcmp0 (global_boost, "0") == 0) {
+      g_debug ("Global CPU boost is disabled, skipping per-policy boost");
+      global_boost_enabled = FALSE;
+    }
   }
 
   epp_pref = profile_to_epp_pref (profile, battery);
@@ -235,10 +248,19 @@ apply_pref_to_devices (GPtrArray   *devices,
     if (!ppd_utils_write (epp, epp_pref, error))
       return FALSE;
 
-    cpb = g_build_filename (base, "boost", NULL);
-    if (g_file_test (cpb, G_FILE_TEST_EXISTS)) {
-      if (!ppd_utils_write (cpb, cpb_pref, error))
-        return FALSE;
+    if (global_boost_enabled) {
+      cpb = g_build_filename (base, "boost", NULL);
+      if (g_file_test (cpb, G_FILE_TEST_EXISTS)) {
+        g_autoptr(GError) cpb_error = NULL;
+        if (!ppd_utils_write (cpb, cpb_pref, &cpb_error)) {
+          if (g_error_matches (cpb_error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT)) {
+            g_warning ("Failed to write boost to %s: %s", cpb, cpb_error->message);
+          } else {
+            g_propagate_error (error, g_steal_pointer (&cpb_error));
+            return FALSE;
+          }
+        }
+      }
     }
 
     min_freq_path = g_build_filename (base, min_freq, NULL);
