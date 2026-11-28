@@ -1,7 +1,7 @@
 [Unit]
 Description=Power Profiles daemon
 Conflicts=tuned.service tlp.service auto-cpufreq.service system76-power.service
-After=multi-user.target display-manager.target
+After=multi-user.target
 
 [Service]
 Type=dbus
