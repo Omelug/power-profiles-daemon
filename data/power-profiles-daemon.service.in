@@ -22,7 +22,6 @@ MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
 PrivateDevices=yes
 PrivateTmp=yes
-PrivateNetwork=yes
 PrivateUsers=yes
 ProtectClock=yes
 ProtectControlGroups=yes
