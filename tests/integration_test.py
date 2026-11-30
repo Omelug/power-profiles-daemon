@@ -2360,6 +2360,45 @@ class Tests(dbusmock.DBusTestCase):
 
         self.stop_daemon()
 
+    def test_class_platform_profile_hotplug(self):
+        """A platform profile class device added after startup is picked up via udev"""
+
+        self.start_daemon()
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
+
+        dev = self.testbed.add_device(
+            "platform-profile",
+            "platform-profile-0",
+            None,
+            [
+                "name",
+                "test0\n",
+                "profile",
+                "balanced\n",
+                "choices",
+                "low-power balanced performance\n",
+            ],
+            [],
+        )
+        self.testbed.uevent(dev, "add")
+
+        self.assert_eventually(
+            lambda: self.get_dbus_property("Profiles")[0]["PlatformDriver"]
+            == "platform_profile"
+        )
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(len(profiles), 3)
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assertEqual(self.read_class_platform_profile(0), b"performance")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.assertEqual(self.read_class_platform_profile(0), b"low-power")
+
+        self.stop_daemon()
+
     def test_custom_acpi_platform_profile(self):
         self.create_custom_platform_profile()
         self.start_daemon()

@@ -13,6 +13,7 @@
 #include "config.h"
 
 #include <glib-unix.h>
+#include <gudev/gudev.h>
 #include <locale.h>
 #include <polkit/polkit.h>
 #include <stdlib.h>
@@ -97,6 +98,8 @@ typedef struct {
 
   guint logind_sleep_signal_id;
 
+  GUdevClient *platform_profile_client;
+
   DebugOptions *debug_options;
 } PpdApp;
 
@@ -134,6 +137,7 @@ static PpdApp *ppd_app = NULL;
 static void stop_profile_drivers (PpdApp *data);
 static void start_profile_drivers (PpdApp *data);
 static void upower_battery_set_power_changed_reason (PpdApp *, PpdPowerChangedReason);
+static void restart_profile_drivers (PpdApp *data);
 
 /* profile drivers and actions */
 #include "ppd-action-trickle-charge.h"
@@ -1493,6 +1497,34 @@ driver_probe_request_cb (PpdDriver *driver,
   restart_profile_drivers (data);
 }
 
+/* The platform-profile driver may fail to probe at startup if the
+ * kernel has not set up the device yet (e.g. the platform driver is still
+ * loading). Listen to udev events for the platform-profile subsystem and
+ * restart the profile drivers when the device is added or removed, so
+ * the driver can be re-probed once it is available.
+ */
+static void
+platform_profile_uevent_cb (GUdevClient  *client,
+                            const gchar  *action,
+                            GUdevDevice  *device,
+                            gpointer      user_data)
+{
+  PpdApp *data = user_data;
+
+  if (g_strcmp0 (action, "add") != 0 && g_strcmp0 (action, "remove") != 0)
+    return;
+
+  /* Ignore events that arrive before the daemon has started up; the
+   * initial driver setup will probe the drivers at startup. */
+  if (!data->was_started)
+    return;
+
+  g_debug ("Platform profile device %s (%s), restarting profile drivers",
+           action, g_udev_device_get_sysfs_path (device));
+
+  restart_profile_drivers (data);
+}
+
 static void
 disconnect_array_objects_signals_by_data (GPtrArray *array,
                                           void      *data)
@@ -1866,6 +1898,8 @@ free_app_data (PpdApp *data)
 
   stop_profile_drivers (data);
 
+  g_clear_object (&data->platform_profile_client);
+
   g_clear_handle_id (&data->name_id, g_bus_unown_name);
   g_clear_handle_id (&data->legacy_name_id, g_bus_unown_name);
 
@@ -2062,6 +2096,7 @@ int main (int argc, char **argv)
   g_autoptr(PpdApp) data = NULL;
   g_autoptr(GOptionContext) option_context = NULL;
   g_autoptr(GError) error = NULL;
+  const gchar *platform_profile_subsystems[] = { "platform-profile", NULL };
 
   debug_options->log_level = G_LOG_LEVEL_MESSAGE;
   debug_options->group = g_option_group_new ("debug",
@@ -2096,6 +2131,10 @@ int main (int argc, char **argv)
   g_unix_signal_add (SIGINT, quit_signal_callback, data);
 
   g_info ("Starting power-profiles-daemon version "VERSION);
+
+  data->platform_profile_client = g_udev_client_new (platform_profile_subsystems);
+  g_signal_connect (data->platform_profile_client, "uevent",
+                    G_CALLBACK (platform_profile_uevent_cb), data);
 
   load_configuration (data);
   ppd_app = data;
