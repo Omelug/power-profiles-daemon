@@ -820,8 +820,8 @@ actions_activate_profile (GPtrArray *actions,
 
     if (!ppd_action_activate_profile (action, profile, &error))
       g_warning ("Failed to activate action '%s' to profile %s: %s",
-                 ppd_profile_to_str (profile),
                  ppd_action_get_action_name (action),
+                 ppd_profile_to_str (profile),
                  error->message);
   }
 }
