@@ -5,7 +5,6 @@ import os
 import signal
 import subprocess
 import sys
-from gi.repository import Gio, GLib
 
 PP_NAME = "org.freedesktop.UPower.PowerProfiles"
 PP_PATH = "/org/freedesktop/UPower/PowerProfiles"
@@ -83,7 +82,9 @@ def get_profiles_property(prop):
 def get_profile_choices():
     try:
         return [profile["Profile"] for profile in get_profiles_property("Profiles")]
-    except GLib.Error:
+    except Exception:
+        # GLib.Error at runtime;
+        # NameError/ImportError when imported by build tools
         return []
 
 
@@ -353,6 +354,9 @@ def main():
     if unknown:
         msg = argparse._("unrecognized arguments: %s")
         parser.error(msg % " ".join(unknown))
+
+    global Gio, GLib
+    from gi.repository import Gio, GLib  # noqa: import-outside-toplevel
 
     args.func(args)
 
